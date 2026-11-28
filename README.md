@@ -37,7 +37,17 @@ uv run tools update --branch 3.0
 
 # Limit the update to multiple specific branches
 uv run tools update --branch 3.0 --branch 3.2
+
+# Update to a specific stable release (replace 3.0.31 with the desired version)
+uv run tools update --version=3.0.31
+uv run tools update --branch 3.0 --version=3.0.31
 ```
+
+`--version` selects a single branch from the version's major and minor numbers.
+If you also pass `--branch`, it must match the version. The requested version
+must be newer than `HAPROXY_VERSION` in that branch's Dockerfile and have a
+matching stable tag. An equal or older version exits with status 2 before any
+network requests. You can combine `--version` with `--check` or `--dry-run`.
 
 If the repository root cannot be detected automatically, specify it explicitly
 with `--root /path/to/repository`.

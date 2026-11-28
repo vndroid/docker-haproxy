@@ -118,10 +118,13 @@ def find_dockerfile(root: Path | None, branch: str) -> Path:
     )
 
 
-def get_remote_tags(repo_url: str) -> str:
+def get_remote_tags(repo_url: str, tag: str | None = None) -> str:
+    command = ["git", "ls-remote", "--tags", "--refs", repo_url]
+    if tag is not None:
+        command.append(tag)
     try:
         result = subprocess.run(
-            ["git", "ls-remote", "--tags", "--refs", repo_url],
+            command,
             check=True,
             capture_output=True,
             text=True,
@@ -187,6 +190,7 @@ def update(
     repo_url: str | None,
     check: bool,
     dry_run: bool,
+    version: str | None = None,
 ) -> int:
     if not re.fullmatch(r"\d+\.\d+", branch):
         raise UpdateError("branch must use a format such as 3.0.")
@@ -195,31 +199,44 @@ def update(
     content = dockerfile_path.read_text(encoding="utf-8")
     current = parse_current_version(content)
     remote = repo_url or REMOTE_URL_TEMPLATE.format(branch=branch)
-    latest = parse_latest_version(get_remote_tags(remote), branch)
+    target = (
+        version if version is not None else parse_latest_version(get_remote_tags(remote), branch)
+    )
+    current_parts = tuple(map(int, current.split(".")))
+    target_parts = tuple(map(int, target.split(".")))
 
-    if tuple(map(int, latest.split("."))) < tuple(map(int, current.split("."))):
+    if version is not None and target_parts <= current_parts:
         raise UpdateError(
-            f"latest remote version {latest} is older than current version {current}."
+            f"requested version {target} must be newer than current version {current}."
         )
-    if latest == current:
+    if target_parts < current_parts:
+        raise UpdateError(
+            f"latest remote version {target} is older than current version {current}."
+        )
+    if target_parts == current_parts:
         print(f"HAProxy {branch} is up to date: {current}")
         return 0
+    if version is not None:
+        tag = f"refs/tags/v{target}"
+        tags = get_remote_tags(remote, tag)
+        if not any(line.partition("\t")[2] == tag for line in tags.splitlines()):
+            raise UpdateError(f"stable tag v{target} was not found in the remote repository.")
     if check:
-        print(f"HAProxy {branch} update available: {current} -> {latest}.")
+        print(f"HAProxy {branch} update available: {current} -> {target}.")
         return 1
 
-    filename = f"haproxy-{latest}.tar.gz"
-    download_url = DOWNLOAD_URL_TEMPLATE.format(branch=branch, version=latest)
+    filename = f"haproxy-{target}.tar.gz"
+    download_url = DOWNLOAD_URL_TEMPLATE.format(branch=branch, version=target)
     sha256 = get_checksum(f"{download_url}.sha256", filename)
-    updated = render_dockerfile(content, latest, download_url, sha256)
+    updated = render_dockerfile(content, target, download_url, sha256)
 
     if dry_run:
-        print(f"Would update {dockerfile_path}: {current} -> {latest}")
+        print(f"Would update {dockerfile_path}: {current} -> {target}")
         print(f"HAPROXY_SHA256={sha256}")
         return 0
 
     dockerfile_path.write_text(updated, encoding="utf-8")
-    print(f"Updated {dockerfile_path}: {current} -> {latest}")
+    print(f"Updated {dockerfile_path}: {current} -> {target}")
     return 0
 
 
@@ -232,7 +249,11 @@ def build_parser() -> argparse.ArgumentParser:
     update_parser.add_argument(
         "--branch",
         action="append",
-        help="only update this branch (repeatable; default: all detected branches)",
+        help="only update this branch (repeatable without --version; default: all detected branches)",
+    )
+    update_parser.add_argument(
+        "--version",
+        help="update to a specific newer stable version (e.g. 3.0.31); implies its branch",
     )
     update_parser.add_argument("--root", type=Path, help="docker-haproxy repository root")
     update_parser.add_argument("--repo-url", help="override the HAProxy Git repository URL")
@@ -251,10 +272,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     try:
+        selected_branches = list(dict.fromkeys(args.branch or []))
+        if args.version is not None:
+            number = r"(?:0|[1-9][0-9]*)"
+            match = re.fullmatch(rf"({number}\.{number})\.{number}", args.version)
+            if not match:
+                raise UpdateError("--version must be a stable version such as 3.0.31.")
+            version_branch = match.group(1)
+            if selected_branches and selected_branches != [version_branch]:
+                raise UpdateError(f"--version {args.version} requires branch {version_branch}.")
+            selected_branches = [version_branch]
+
         root = find_repository_root(args.root)
-        branches = list(dict.fromkeys(args.branch or discover_branches(root)))
+        branches = selected_branches or discover_branches(root)
         if args.repo_url and len(branches) != 1:
-            raise UpdateError("--repo-url requires exactly one --branch.")
+            raise UpdateError("--repo-url requires a single selected branch.")
 
         statuses = [
             update(
@@ -263,6 +295,7 @@ def main() -> None:
                 repo_url=args.repo_url,
                 check=args.check,
                 dry_run=args.dry_run,
+                version=args.version,
             )
             for branch in branches
         ]
